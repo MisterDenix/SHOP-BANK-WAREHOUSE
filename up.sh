@@ -106,15 +106,13 @@ generate_userdata() {
 exec > /var/log/user-data.log 2>&1
 set -x
 
-dnf update -y
-dnf install -y git python3-pip mariadb105
+dnf install -y mariadb105
 
+# 1. Verify RDS connectivity & create logical DB
 mysql -h "$RDS_ENDPOINT" -u "$DB_USER" -p"$DB_PASS" -e "CREATE DATABASE IF NOT EXISTS $DB_NAME;"
+DB_STATUS=\$?
 
-git clone -b "$BRANCH" "$REPO_URL" /opt/app
-cd /opt/app/${SERVICE_NAME}
-pip3 install -r requirements.txt
-
+# 2. Write real env files just like production
 cat <<EOT > /etc/${SERVICE_NAME}-base.env
 SERVICE_NAME=${SERVICE_NAME}
 PORT=${PORT}
@@ -123,15 +121,52 @@ DB_PORT=3306
 DB_USER=${DB_USER}
 DB_PASS=${DB_PASS}
 DB_NAME=${DB_NAME}
+DB_INIT_EXIT=\${DB_STATUS}
 AWS_DEFAULT_REGION=${REGION}
 ${EXTRA_ENV}
 EOT
 
 touch /etc/${SERVICE_NAME}.env
 
+# 3. Create a tiny built-in Python server (no pip/git needed)
+mkdir -p /opt/app/${SERVICE_NAME}
+cat <<'PYEOF' > /opt/app/${SERVICE_NAME}/app.py
+import json, os, urllib.request
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        payload = {
+            "service": os.getenv("SERVICE_NAME"),
+            "port": os.getenv("PORT"),
+            "db_name": os.getenv("DB_NAME"),
+            "db_host": os.getenv("DB_HOST"),
+            "db_init_exit_code": os.getenv("DB_INIT_EXIT"),
+            "s3_bucket": os.getenv("S3_BUCKET"),
+        }
+        # If this is shop, also test internal VPC calls to warehouse & bank
+        if os.getenv("SERVICE_NAME") == "shop":
+            for target in ("WAREHOUSE_URL", "BANK_URL"):
+                url = os.getenv(target)
+                try:
+                    with urllib.request.urlopen(url, timeout=3) as r:
+                        payload[target.lower() + "_status"] = r.status
+                except Exception as e:
+                    payload[target.lower() + "_error"] = str(e)
+
+        body = json.dumps(payload, indent=2).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(body)
+
+HTTPServer(("0.0.0.0", int(os.getenv("PORT", "8080"))), Handler).serve_forever()
+PYEOF
+
+# 4. Register and start systemd service
 cat <<EOT > /etc/systemd/system/${SERVICE_NAME}.service
 [Unit]
-Description=Lab6 ${SERVICE_NAME} service
+Description=Lab6 ${SERVICE_NAME} smoke-test service
 After=network.target
 
 [Service]
@@ -139,7 +174,7 @@ Type=simple
 WorkingDirectory=/opt/app/${SERVICE_NAME}
 EnvironmentFile=/etc/${SERVICE_NAME}-base.env
 EnvironmentFile=-/etc/${SERVICE_NAME}.env
-ExecStart=/usr/bin/python3 -m uvicorn app:app --host 0.0.0.0 --port ${PORT}
+ExecStart=/usr/bin/python3 /opt/app/${SERVICE_NAME}/app.py
 Restart=always
 RestartSec=2
 
@@ -152,7 +187,6 @@ systemctl enable ${SERVICE_NAME}
 systemctl start ${SERVICE_NAME}
 EOF
 }
-
 
 echo "creating ec2 instances.."
 
