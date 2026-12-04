@@ -209,6 +209,9 @@ AMI_ID=$(aws ec2 describe-images --region "$REGION" --owners amazon \
     --query "sort_by(Images, &CreationDate)[-1].ImageId" --output text)
 echo "Amazon Linux 2023 AMI: $AMI_ID"
 
+generate_userdata "warehouse" "8081" "warehouse" "" "/tmp/ud_warehouse.sh"
+generate_userdata "bank" "8082" "bank" "" "/tmp/ud_bank.sh"
+
 WAREHOUSE_EC2=$(aws ec2 run-instances --region "$REGION" \
     --image-id "$AMI_ID" --instance-type t3.micro --key-name "$KEY_NAME" \
     --security-group-ids "$WAREHOUSE_SG" \
@@ -241,6 +244,14 @@ aws s3api create-bucket --bucket "$S3_BUCKET" --region "$REGION" > /dev/null
 echo "S3 Bucket: $S3_BUCKET"
 
 
+SHOP_EXTRA_ENV="S3_BUCKET=${S3_BUCKET}
+WAREHOUSE_URL=http://${WAREHOUSE_PRIV_IP}:8081
+BANK_URL=http://${BANK_PRIV_IP}:8082
+DECISION_DELAY=0
+USE_2PC=true"
+
+generate_userdata "shop" "8080" "shop" "$SHOP_EXTRA_ENV" "/tmp/ud_shop.sh"
+
 SHOP_EC2=$(aws ec2 run-instances --region "$REGION" \
     --image-id "$AMI_ID" --instance-type t3.micro --key-name "$KEY_NAME" \
     --security-group-ids "$SHOP_SG" \
@@ -260,7 +271,7 @@ BANK_PUB_IP=$(aws ec2 describe-instances --region "$REGION" --instance-ids "$BAN
 
 echo "services started"
 
-
+rm -f /tmp/ud_warehouse.sh /tmp/ud_bank.sh /tmp/ud_shop.sh
 
 #save state
 cat <<EOF > "$STATE_FILE"
