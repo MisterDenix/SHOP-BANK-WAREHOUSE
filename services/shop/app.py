@@ -1,5 +1,6 @@
 import json
 import os
+import time
 import uuid
 from contextlib import asynccontextmanager
 
@@ -13,7 +14,7 @@ from pydantic import BaseModel, Field
 WAREHOUSE_URL = os.getenv("WAREHOUSE_URL")
 BANK_URL = os.getenv("BANK_URL")
 S3_BUCKET = os.getenv("S3_BUCKET", "")
-AWS_REGION = os.getenv("REGION", "us-east-1")
+AWS_REGION = os.getenv("AWS_DEFAULT_REGION", "us-east-1")
 PRODUCT_PRICE = int(os.getenv("PRODUCT_PRICE", "1000"))
 REQUEST_TIMEOUT = float(os.getenv("REQUEST_TIMEOUT", "3.0"))
 
@@ -62,6 +63,20 @@ def update_order_status(order_id: str, status: str):
         conn.close()
 
 
+def release_warehouse_stock(order_id: str):
+    for _ in range(3):
+        try:
+            resp = requests.post(
+                f"{WAREHOUSE_URL}/release",
+                json={"order_id": order_id},
+                timeout=REQUEST_TIMEOUT,
+            )
+            if resp.status_code < 500:
+                return
+        except requests.RequestException:
+            time.sleep(0.2)
+
+
 def upload_receipt_to_s3(order_data: dict):
     if not S3_BUCKET:
         return
@@ -95,7 +110,6 @@ def create_order(order: OrderRequest):
     order_id = str(uuid.uuid4())
     total_amount = order.qty * PRODUCT_PRICE
 
-    # 1. Створюємо запис замовлення у БД зі статусом PENDING
     conn = get_conn()
     try:
         with conn.cursor() as cur:
@@ -110,11 +124,11 @@ def create_order(order: OrderRequest):
     finally:
         conn.close()
 
-    # 2. Прямий запит на списання товару зі Складу
+    # 1. Просимо Склад зарезервувати товар
     try:
         w_resp = requests.post(
-            f"{WAREHOUSE_URL}/deduct",
-            json={"product": order.product, "qty": order.qty},
+            f"{WAREHOUSE_URL}/reserve",
+            json={"order_id": order_id, "product": order.product, "qty": order.qty},
             timeout=REQUEST_TIMEOUT,
         )
         if w_resp.status_code == 409:
@@ -126,7 +140,7 @@ def create_order(order: OrderRequest):
         update_order_status(order_id, "FAILED")
         return JSONResponse(status_code=503, content={"error": "service_unavailable"})
 
-    # 3. Прямий запит на списання грошей у Банку (без відкату Складу при невдачі)
+    # 2. Просимо Банк списати гроші
     try:
         b_resp = requests.post(
             f"{BANK_URL}/charge",
@@ -134,15 +148,17 @@ def create_order(order: OrderRequest):
             timeout=REQUEST_TIMEOUT,
         )
         if b_resp.status_code == 402:
+            release_warehouse_stock(order_id)
             update_order_status(order_id, "FAILED")
             return JSONResponse(status_code=402, content={"error": "insufficient_funds"})
         if b_resp.status_code != 200:
             raise requests.RequestException("Bank error")
     except requests.RequestException:
+        release_warehouse_stock(order_id)
         update_order_status(order_id, "FAILED")
         return JSONResponse(status_code=503, content={"error": "service_unavailable"})
 
-    # 4. Підтверджуємо замовлення та зберігаємо чек у S3
+    # 3. Записуємо замовлення зі статусом CONFIRMED у свою базу та чек у S3
     update_order_status(order_id, "CONFIRMED")
 
     try:
@@ -159,6 +175,7 @@ def create_order(order: OrderRequest):
     except Exception:
         pass
 
+    # 4. Повертаємо покупцю 201
     return JSONResponse(
         status_code=201,
         content={"order_id": order_id, "status": "CONFIRMED"},

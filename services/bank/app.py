@@ -37,7 +37,7 @@ def init_db():
             cur.execute("""
                 CREATE TABLE IF NOT EXISTS accounts (
                     user_id VARCHAR(64) PRIMARY KEY,
-                    balance INT NOT NULL
+                    balance INT NOT NULL CHECK (balance >= 0)
                 ) ENGINE=InnoDB;
             """)
             cur.execute("SELECT COUNT(*) AS cnt FROM accounts;")
@@ -67,26 +67,33 @@ def charge(req: ChargeRequest):
     conn = get_conn()
     try:
         with conn.cursor() as cur:
+            # Атомарна перевірка балансу та списання коштів на боці БД
             cur.execute(
-                "SELECT balance FROM accounts WHERE user_id = %s;",
-                (req.user,),
+                """
+                UPDATE accounts
+                SET balance = balance - %s
+                WHERE user_id = %s AND balance >= %s;
+                """,
+                (req.amount, req.user, req.amount),
             )
-            row = cur.fetchone()
 
-            if not row or row["balance"] < req.amount:
+            if cur.rowcount == 0:
                 conn.rollback()
                 return JSONResponse(
                     status_code=402,
                     content={"error": "insufficient_funds"},
                 )
 
-            new_balance = row["balance"] - req.amount
             cur.execute(
-                "UPDATE accounts SET balance = %s WHERE user_id = %s;",
-                (new_balance, req.user),
+                "SELECT balance FROM accounts WHERE user_id = %s;",
+                (req.user,),
             )
+            new_balance = cur.fetchone()["balance"]
         conn.commit()
         return {"status": "charged", "user": req.user, "balance": new_balance}
+    except pymysql.MySQLError:
+        conn.rollback()
+        return JSONResponse(status_code=402, content={"error": "insufficient_funds"})
     finally:
         conn.close()
 

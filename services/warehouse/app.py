@@ -6,7 +6,7 @@ from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-
+INITIAL_PRODUCT_ID = os.getenv("INITIAL_PRODUCT_ID", "p1")
 INITIAL_PRODUCT_NAME = os.getenv("INITIAL_PRODUCT_NAME", "Зарядна станція")
 INITIAL_STOCK = int(os.getenv("INITIAL_STOCK", "10"))
 
@@ -25,8 +25,8 @@ def get_conn():
 
 def seed_products(cur):
     cur.execute(
-        "INSERT INTO products (name, stock) VALUES ( %s, %s);",
-        (INITIAL_PRODUCT_NAME, INITIAL_STOCK),
+        "INSERT INTO products (product_id, name, stock) VALUES (%s, %s, %s);",
+        (INITIAL_PRODUCT_ID, INITIAL_PRODUCT_NAME, INITIAL_STOCK),
     )
 
 
@@ -36,9 +36,17 @@ def init_db():
         with conn.cursor() as cur:
             cur.execute("""
                 CREATE TABLE IF NOT EXISTS products (
-                    product_id INT AUTO_INCREMENT PRIMARY KEY,
+                    product_id VARCHAR(64) PRIMARY KEY,
                     name VARCHAR(128) NOT NULL,
-                    stock INT NOT NULL
+                    stock INT NOT NULL CHECK (stock >= 0)
+                ) ENGINE=InnoDB;
+            """)
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS reservations (
+                    order_id VARCHAR(64) PRIMARY KEY,
+                    product_id VARCHAR(64) NOT NULL,
+                    qty INT NOT NULL,
+                    status VARCHAR(16) NOT NULL
                 ) ENGINE=InnoDB;
             """)
             cur.execute("SELECT COUNT(*) AS cnt FROM products;")
@@ -58,36 +66,81 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="Warehouse Service (Level 1)", lifespan=lifespan)
 
 
-class DeductRequest(BaseModel):
+class ReserveRequest(BaseModel):
+    order_id: str
     product: str
     qty: int = Field(gt=0)
 
 
-@app.post("/deduct")
-def deduct(req: DeductRequest):
+class ReleaseRequest(BaseModel):
+    order_id: str
+
+
+@app.post("/reserve")
+def reserve(req: ReserveRequest):
     conn = get_conn()
     try:
         with conn.cursor() as cur:
+            # Атомарна перевірка та списання на боці БД
             cur.execute(
-                "SELECT stock FROM products WHERE product_id = %s;",
-                (req.product,),
+                """
+                UPDATE products
+                SET stock = stock - %s
+                WHERE product_id = %s AND stock >= %s;
+                """,
+                (req.qty, req.product, req.qty),
             )
-            row = cur.fetchone()
 
-            if not row or row["stock"] < req.qty:
+            if cur.rowcount == 0:
                 conn.rollback()
                 return JSONResponse(
                     status_code=409,
                     content={"error": "out_of_stock"},
                 )
 
-            new_stock = row["stock"] - req.qty
             cur.execute(
-                "UPDATE products SET stock = %s WHERE product_id = %s;",
-                (new_stock, req.product),
+                """
+                INSERT INTO reservations (order_id, product_id, qty, status)
+                VALUES (%s, %s, %s, 'RESERVED');
+                """,
+                (req.order_id, req.product, req.qty),
             )
         conn.commit()
-        return {"status": "deducted", "product": req.product, "stock": new_stock}
+        return {"status": "reserved", "order_id": req.order_id}
+    except pymysql.MySQLError:
+        conn.rollback()
+        return JSONResponse(status_code=409, content={"error": "out_of_stock"})
+    finally:
+        conn.close()
+
+
+@app.post("/release")
+def release(req: ReleaseRequest):
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            # Атомарно переводимо резерв у RELEASED лише один раз
+            cur.execute(
+                """
+                UPDATE reservations
+                SET status = 'RELEASED'
+                WHERE order_id = %s AND status = 'RESERVED';
+                """,
+                (req.order_id,),
+            )
+
+            if cur.rowcount > 0:
+                cur.execute(
+                    "SELECT product_id, qty FROM reservations WHERE order_id = %s;",
+                    (req.order_id,),
+                )
+                res = cur.fetchone()
+                cur.execute(
+                    "UPDATE products SET stock = stock + %s WHERE product_id = %s;",
+                    (res["qty"], res["product_id"]),
+                )
+        conn.commit()
+        return {"status": "released", "order_id": req.order_id}
     finally:
         conn.close()
 
@@ -109,6 +162,7 @@ def reset():
     conn = get_conn()
     try:
         with conn.cursor() as cur:
+            cur.execute("TRUNCATE TABLE reservations;")
             cur.execute("TRUNCATE TABLE products;")
             seed_products(cur)
         conn.commit()
