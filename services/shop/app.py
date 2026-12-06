@@ -1,5 +1,6 @@
 import json
 import logging
+import subprocess
 import os
 import threading
 import time
@@ -332,10 +333,21 @@ def get_state():
     }
 
 
-@app.get("/journal-logs")
-def get_logs():
-    conn = get_conn()
+def read_local_logs(service_name: str, lines: int = 25):
+    try:
+        output = subprocess.check_output(
+            ["journalctl", "-u", service_name, "-n", str(lines), "--no-pager"],
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        return output.splitlines()
+    except Exception as exc:
+        return [f"Error reading logs: {exc}"]
 
+
+@app.get("/journal-logs")
+def get_logs(lines: int = 25):
+    conn = get_conn()
     try:
         with conn.cursor() as cur:
             cur.execute("SELECT * FROM tx_log ORDER BY updated_at;")
@@ -343,22 +355,31 @@ def get_logs():
     finally:
         conn.close()
 
-    try:
-        wh_tx = requests.get(f"{WAREHOUSE_URL}/journal-logs", timeout=REQUEST_TIMEOUT).json().get("transactions", [])
-    except requests.RequestException as exc:
-        wh_tx = {"error": str(exc)}
+    participants_tx = {}
+    for row in shop_logs:
+        tx_id = row["tx_id"]
+        participants_tx[tx_id] = {}
+        for name, base_url in (("warehouse", WAREHOUSE_URL), ("bank", BANK_URL)):
+            try:
+                r = requests.get(f"{base_url}/tx/{tx_id}", timeout=REQUEST_TIMEOUT)
+                participants_tx[tx_id][name] = {"status_code": r.status_code, "body": r.json()}
+            except requests.RequestException as exc:
+                participants_tx[tx_id][name] = {"error": str(exc)}
 
-    try:
-        bank_tx = requests.get(f"{BANK_URL}/journal-logs", timeout=REQUEST_TIMEOUT).json().get("transactions", [])
-    except requests.RequestException as exc:
-        bank_tx = {"error": str(exc)}
+    # Збираємо системні логи (journalctl) з усіх трьох сервісів
+    service_logs = {"shop": read_local_logs("shop", lines)}
+    for name, base_url in (("warehouse", WAREHOUSE_URL), ("bank", BANK_URL)):
+        try:
+            r = requests.get(f"{base_url}/logs", params={"lines": lines}, timeout=REQUEST_TIMEOUT)
+            service_logs[name] = r.json().get("logs", r.json())
+        except requests.RequestException as exc:
+            service_logs[name] = [f"Unreachable: {exc}"]
 
     return {
         "shop_tx_log": shop_logs,
-        "warehouse_tx": wh_tx,
-        "bank_tx": bank_tx,
-    }
-                            
+        "participants_tx_status": participants_tx,
+        "service_logs": service_logs,
+    }                            
 
 
 

@@ -1,6 +1,7 @@
 import logging
 import os
 from contextlib import asynccontextmanager
+import subprocess
 
 import pymysql
 from fastapi import FastAPI
@@ -220,15 +221,17 @@ def get_state():
         conn.close()
 
 
-@app.get("/journal-logs")
-def list_tx():
-    conn = get_conn()
+@app.get("/logs")
+def get_service_logs(lines: int = 25):
     try:
-        with conn.cursor() as cur:
-            cur.execute("SELECT * FROM tx_records;")
-            return {"transactions": cur.fetchall()}
-    finally:
-        conn.close()
+        output = subprocess.check_output(
+            ["journalctl", "-u", "warehouse", "-n", str(lines), "--no-pager"],
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        return {"logs": output.splitlines()}
+    except Exception as exc:
+        return {"error": str(exc)}
 
 
 @app.post("/reset")
