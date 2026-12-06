@@ -1,4 +1,5 @@
 import os
+import time
 from contextlib import asynccontextmanager
 
 import pymysql
@@ -37,7 +38,7 @@ def init_db():
             cur.execute("""
                 CREATE TABLE IF NOT EXISTS accounts (
                     user_id VARCHAR(64) PRIMARY KEY,
-                    balance INT NOT NULL CHECK (balance >= 0)
+                    balance INT NOT NULL
                 ) ENGINE=InnoDB;
             """)
             cur.execute("SELECT COUNT(*) AS cnt FROM accounts;")
@@ -54,7 +55,7 @@ async def lifespan(app: FastAPI):
     yield
 
 
-app = FastAPI(title="Bank Service (Level 1)", lifespan=lifespan)
+app = FastAPI(title="Bank Service (Naive)", lifespan=lifespan)
 
 
 class ChargeRequest(BaseModel):
@@ -67,22 +68,24 @@ def charge(req: ChargeRequest):
     conn = get_conn()
     try:
         with conn.cursor() as cur:
-            # Атомарна перевірка балансу та списання коштів на боці БД
+            # 1. Окреме читання балансу
             cur.execute(
-                """
-                UPDATE accounts
-                SET balance = balance - %s
-                WHERE user_id = %s AND balance >= %s;
-                """,
-                (req.amount, req.user, req.amount),
+                "SELECT balance FROM accounts WHERE user_id = %s;",
+                (req.user,),
             )
-
-            if cur.rowcount == 0:
+            row = cur.fetchone()
+            if not row or row["balance"] < req.amount:
                 conn.rollback()
-                return JSONResponse(
-                    status_code=402,
-                    content={"error": "insufficient_funds"},
-                )
+                return JSONResponse(status_code=402, content={"error": "insufficient_funds"})
+
+            # 2. Штучна пауза, під час якої паралельний запит теж бачить достатній баланс
+            time.sleep(0.2)
+
+            # 3. Окреме списання коштів
+            cur.execute(
+                "UPDATE accounts SET balance = balance - %s WHERE user_id = %s;",
+                (req.amount, req.user),
+            )
 
             cur.execute(
                 "SELECT balance FROM accounts WHERE user_id = %s;",

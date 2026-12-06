@@ -1,4 +1,5 @@
 import os
+import time
 from contextlib import asynccontextmanager
 
 import pymysql
@@ -38,7 +39,7 @@ def init_db():
                 CREATE TABLE IF NOT EXISTS products (
                     product_id VARCHAR(64) PRIMARY KEY,
                     name VARCHAR(128) NOT NULL,
-                    stock INT NOT NULL CHECK (stock >= 0)
+                    stock INT NOT NULL
                 ) ENGINE=InnoDB;
             """)
             cur.execute("""
@@ -63,7 +64,7 @@ async def lifespan(app: FastAPI):
     yield
 
 
-app = FastAPI(title="Warehouse Service (Level 1)", lifespan=lifespan)
+app = FastAPI(title="Warehouse Service (Naive)", lifespan=lifespan)
 
 
 class ReserveRequest(BaseModel):
@@ -81,22 +82,24 @@ def reserve(req: ReserveRequest):
     conn = get_conn()
     try:
         with conn.cursor() as cur:
-            # Атомарна перевірка та списання на боці БД
+            # 1. Окреме читання поточного залишку
             cur.execute(
-                """
-                UPDATE products
-                SET stock = stock - %s
-                WHERE product_id = %s AND stock >= %s;
-                """,
-                (req.qty, req.product, req.qty),
+                "SELECT stock FROM products WHERE product_id = %s;",
+                (req.product,),
             )
-
-            if cur.rowcount == 0:
+            row = cur.fetchone()
+            if not row or row["stock"] < req.qty:
                 conn.rollback()
-                return JSONResponse(
-                    status_code=409,
-                    content={"error": "out_of_stock"},
-                )
+                return JSONResponse(status_code=409, content={"error": "out_of_stock"})
+
+            # 2. Штучна пауза, під час якої інші запити встигають прочитати старий stock
+            time.sleep(0.2)
+
+            # 3. Окреме списання без перевірки залишку
+            cur.execute(
+                "UPDATE products SET stock = stock - %s WHERE product_id = %s;",
+                (req.qty, req.product),
+            )
 
             cur.execute(
                 """
@@ -119,7 +122,6 @@ def release(req: ReleaseRequest):
     conn = get_conn()
     try:
         with conn.cursor() as cur:
-            # Атомарно переводимо резерв у RELEASED лише один раз
             cur.execute(
                 """
                 UPDATE reservations
