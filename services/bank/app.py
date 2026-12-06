@@ -222,7 +222,7 @@ def get_state():
 def get_service_logs(lines: int = 25):
     try:
         output = subprocess.check_output(
-            ["journalctl", "-u", "warehouse", "-n", str(lines), "--no-pager"],
+            ["journalctl", "-u", "bank", "-n", str(lines), "--no-pager"],
             stderr=subprocess.STDOUT,
             text=True,
         )
