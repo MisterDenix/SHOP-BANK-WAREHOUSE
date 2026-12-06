@@ -41,10 +41,13 @@ BODY_2=$(echo "$RESP_2" | sed '$d')
 echo "Відповідь HTTP статус (${CODE_2}): ${BODY_2}"
 echo ""
 
-echo "Запит GET ${BASE_URL}/journal-logs"
+echo "Запит GET ${BASE_URL}/logs"
 echo "Відповідь:"
-curl -s "${BASE_URL}/journal-logs" | python3 -m json.tool
+curl -s "${BASE_URL}/logs" | python3 -m json.tool
 echo ""
 
+echo "Запит GET ${BASE_URL}/tx-states"
+curl -s "${BASE_URL}/tx-states" | python3 -m json.tool
+echo ""
 echo "Підсумковий стан "
 curl -s "${BASE_URL}/state" | python3 -m json.tool

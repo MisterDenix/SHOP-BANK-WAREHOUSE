@@ -345,27 +345,8 @@ def read_local_logs(service_name: str, lines: int = 25):
         return [f"Error reading logs: {exc}"]
 
 
-@app.get("/journal-logs")
+@app.get("/logs")
 def get_logs(lines: int = 25):
-    conn = get_conn()
-    try:
-        with conn.cursor() as cur:
-            cur.execute("SELECT * FROM tx_log ORDER BY updated_at;")
-            shop_logs = cur.fetchall()
-    finally:
-        conn.close()
-
-    participants_tx = {}
-    for row in shop_logs:
-        tx_id = row["tx_id"]
-        participants_tx[tx_id] = {}
-        for name, base_url in (("warehouse", WAREHOUSE_URL), ("bank", BANK_URL)):
-            try:
-                r = requests.get(f"{base_url}/tx/{tx_id}", timeout=REQUEST_TIMEOUT)
-                participants_tx[tx_id][name] = {"status_code": r.status_code, "body": r.json()}
-            except requests.RequestException as exc:
-                participants_tx[tx_id][name] = {"error": str(exc)}
-
     # Збираємо системні логи (journalctl) з усіх трьох сервісів
     service_logs = {"shop": read_local_logs("shop", lines)}
     for name, base_url in (("warehouse", WAREHOUSE_URL), ("bank", BANK_URL)):
@@ -375,12 +356,43 @@ def get_logs(lines: int = 25):
         except requests.RequestException as exc:
             service_logs[name] = [f"Unreachable: {exc}"]
 
-    return {
-        "shop_tx_log": shop_logs,
-        "participants_tx_status": participants_tx,
-        "service_logs": service_logs,
-    }                            
+    return service_logs                      
 
+
+@app.get("/tx-states")
+def get_all_tx_states():
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT tx_id, order_id, state, phase2_done FROM tx_log ORDER BY updated_at;")
+            rows = cur.fetchall()
+    finally:
+        conn.close()
+
+    results = []
+    for row in rows:
+        tx_id = row["tx_id"]
+        participants = {}
+        for name, base_url in (("warehouse", WAREHOUSE_URL), ("bank", BANK_URL)):
+            try:
+                resp = requests.get(f"{base_url}/tx/{tx_id}", timeout=REQUEST_TIMEOUT)
+                participants[name] = {
+                    "status_code": resp.status_code,
+                    "body": resp.json(),
+                }
+            except requests.RequestException as exc:
+                participants[name] = {"error": str(exc)}
+
+        results.append({
+            "tx_id": tx_id,
+            "order_id": row["order_id"],
+            "shop_state": row["state"],
+            "phase2_done": row["phase2_done"],
+            "warehouse": participants["warehouse"],
+            "bank": participants["bank"],
+        })
+
+    return {"transactions": results}
 
 
 @app.post("/admin/reset")
