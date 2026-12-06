@@ -332,6 +332,38 @@ def get_state():
     }
 
 
+@app.post("/journal-logs")
+def get_logs():
+    #req warehouse
+    #req bank
+    conn = get_conn()
+
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM tx_log")
+            shop_logs = cur.fetchall()
+    finally:
+        conn.close()
+
+    try:
+        wh_tx = requests.get(f"{WAREHOUSE_URL}/tx", timeout=REQUEST_TIMEOUT).json().get("transactions", [])
+    except requests.RequestException as exc:
+        wh_tx = {"error": str(exc)}
+
+    try:
+        bank_tx = requests.get(f"{BANK_URL}/tx", timeout=REQUEST_TIMEOUT).json().get("transactions", [])
+    except requests.RequestException as exc:
+        bank_tx = {"error": str(exc)}
+
+    return {
+        "shop_tx_log": shop_logs,
+        "warehouse_tx": wh_tx,
+        "bank_tx": bank_tx,
+    }
+                            
+
+
+
 @app.post("/admin/reset")
 def admin_reset():
     requests.post(f"{WAREHOUSE_URL}/reset", timeout=REQUEST_TIMEOUT).raise_for_status()

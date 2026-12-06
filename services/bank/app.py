@@ -217,6 +217,17 @@ def get_state():
         conn.close()
 
 
+@app.get("/journal-logs")
+def list_tx():
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM tx_records;")
+            return {"transactions": cur.fetchall()}
+    finally:
+        conn.close()
+
+
 @app.post("/reset")
 def reset():
     conn = get_conn()
