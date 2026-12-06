@@ -332,26 +332,24 @@ def get_state():
     }
 
 
-@app.post("/journal-logs")
+@app.get("/journal-logs")
 def get_logs():
-    #req warehouse
-    #req bank
     conn = get_conn()
 
     try:
         with conn.cursor() as cur:
-            cur.execute("SELECT * FROM tx_log")
+            cur.execute("SELECT * FROM tx_log ORDER BY updated_at;")
             shop_logs = cur.fetchall()
     finally:
         conn.close()
 
     try:
-        wh_tx = requests.get(f"{WAREHOUSE_URL}/tx", timeout=REQUEST_TIMEOUT).json().get("transactions", [])
+        wh_tx = requests.get(f"{WAREHOUSE_URL}/journal-logs", timeout=REQUEST_TIMEOUT).json().get("transactions", [])
     except requests.RequestException as exc:
         wh_tx = {"error": str(exc)}
 
     try:
-        bank_tx = requests.get(f"{BANK_URL}/tx", timeout=REQUEST_TIMEOUT).json().get("transactions", [])
+        bank_tx = requests.get(f"{BANK_URL}/journal-logs", timeout=REQUEST_TIMEOUT).json().get("transactions", [])
     except requests.RequestException as exc:
         bank_tx = {"error": str(exc)}
 
