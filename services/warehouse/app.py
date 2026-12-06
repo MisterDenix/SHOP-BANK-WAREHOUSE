@@ -1,3 +1,4 @@
+import logging
 import os
 from contextlib import asynccontextmanager
 
@@ -5,6 +6,8 @@ import pymysql
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [WAREHOUSE] %(message)s")
 
 INITIAL_PRODUCT_ID = os.getenv("INITIAL_PRODUCT_ID", "p1")
 INITIAL_PRODUCT_NAME = os.getenv("INITIAL_PRODUCT_NAME", "Зарядна станція")
@@ -42,11 +45,11 @@ def init_db():
                 ) ENGINE=InnoDB;
             """)
             cur.execute("""
-                CREATE TABLE IF NOT EXISTS reservations (
-                    order_id VARCHAR(64) PRIMARY KEY,
+                CREATE TABLE IF NOT EXISTS tx_records (
+                    tx_id VARCHAR(64) PRIMARY KEY,
                     product_id VARCHAR(64) NOT NULL,
                     qty INT NOT NULL,
-                    status VARCHAR(16) NOT NULL
+                    state VARCHAR(16) NOT NULL
                 ) ENGINE=InnoDB;
             """)
             cur.execute("SELECT COUNT(*) AS cnt FROM products;")
@@ -63,25 +66,29 @@ async def lifespan(app: FastAPI):
     yield
 
 
-app = FastAPI(title="Warehouse Service (Level 1)", lifespan=lifespan)
+app = FastAPI(title="Warehouse Service (2PC Participant)", lifespan=lifespan)
 
 
-class ReserveRequest(BaseModel):
-    order_id: str
+class PrepareWarehouseRequest(BaseModel):
     product: str
     qty: int = Field(gt=0)
 
 
-class ReleaseRequest(BaseModel):
-    order_id: str
-
-
-@app.post("/reserve")
-def reserve(req: ReserveRequest):
+@app.post("/tx/{tx_id}/prepare")
+def prepare(tx_id: str, req: PrepareWarehouseRequest):
     conn = get_conn()
     try:
         with conn.cursor() as cur:
-            # Атомарна перевірка та списання на боці БД
+            # Перевірка ідемпотентності на випадок повторного запиту
+            cur.execute("SELECT state FROM tx_records WHERE tx_id = %s FOR UPDATE;", (tx_id,))
+            existing = cur.fetchone()
+            if existing:
+                conn.commit()
+                if existing["state"] in ("PREPARED", "COMMITTED"):
+                    return {"vote": "YES"}
+                return {"vote": "NO", "reason": "out_of_stock"}
+
+            # Атомарне утримання товару
             cur.execute(
                 """
                 UPDATE products
@@ -92,55 +99,111 @@ def reserve(req: ReserveRequest):
             )
 
             if cur.rowcount == 0:
-                conn.rollback()
-                return JSONResponse(
-                    status_code=409,
-                    content={"error": "out_of_stock"},
+                cur.execute(
+                    """
+                    INSERT INTO tx_records (tx_id, product_id, qty, state)
+                    VALUES (%s, %s, %s, 'ABORTED');
+                    """,
+                    (tx_id, req.product, req.qty),
                 )
+                conn.commit()
+                logging.info(f"tx={tx_id} PREPARE -> NO (out_of_stock)")
+                return {"vote": "NO", "reason": "out_of_stock"}
 
             cur.execute(
                 """
-                INSERT INTO reservations (order_id, product_id, qty, status)
-                VALUES (%s, %s, %s, 'RESERVED');
+                INSERT INTO tx_records (tx_id, product_id, qty, state)
+                VALUES (%s, %s, %s, 'PREPARED');
                 """,
-                (req.order_id, req.product, req.qty),
+                (tx_id, req.product, req.qty),
             )
         conn.commit()
-        return {"status": "reserved", "order_id": req.order_id}
+        logging.info(f"tx={tx_id} PREPARE -> YES (product={req.product}, qty={req.qty})")
+        return {"vote": "YES"}
     except pymysql.MySQLError:
         conn.rollback()
-        return JSONResponse(status_code=409, content={"error": "out_of_stock"})
+        return {"vote": "NO", "reason": "out_of_stock"}
     finally:
         conn.close()
 
 
-@app.post("/release")
-def release(req: ReleaseRequest):
+@app.post("/tx/{tx_id}/commit")
+def commit_tx(tx_id: str):
     conn = get_conn()
     try:
         with conn.cursor() as cur:
-            # Атомарно переводимо резерв у RELEASED лише один раз
-            cur.execute(
-                """
-                UPDATE reservations
-                SET status = 'RELEASED'
-                WHERE order_id = %s AND status = 'RESERVED';
-                """,
-                (req.order_id,),
-            )
+            cur.execute("SELECT state FROM tx_records WHERE tx_id = %s FOR UPDATE;", (tx_id,))
+            row = cur.fetchone()
+            if not row:
+                conn.rollback()
+                return JSONResponse(status_code=404, content={"error": "unknown_tx"})
 
-            if cur.rowcount > 0:
+            if row["state"] == "PREPARED":
                 cur.execute(
-                    "SELECT product_id, qty FROM reservations WHERE order_id = %s;",
-                    (req.order_id,),
+                    "UPDATE tx_records SET state = 'COMMITTED' WHERE tx_id = %s;",
+                    (tx_id,),
                 )
-                res = cur.fetchone()
+                logging.info(f"tx={tx_id} COMMIT -> COMMITTED")
+
+            cur.execute("SELECT state FROM tx_records WHERE tx_id = %s;", (tx_id,))
+            state = cur.fetchone()["state"]
+        conn.commit()
+        return {"state": state}
+    finally:
+        conn.close()
+
+
+@app.post("/tx/{tx_id}/abort")
+def abort_tx(tx_id: str):
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT product_id, qty, state FROM tx_records WHERE tx_id = %s FOR UPDATE;",
+                (tx_id,),
+            )
+            row = cur.fetchone()
+            if not row:
+                # Якщо учасник не бачив prepare, фіксуємо ABORTED, щоб повторні запити були ідемпотентними
+                cur.execute(
+                    """
+                    INSERT INTO tx_records (tx_id, product_id, qty, state)
+                    VALUES (%s, '', 0, 'ABORTED');
+                    """,
+                    (tx_id,),
+                )
+                conn.commit()
+                return {"state": "ABORTED"}
+
+            if row["state"] == "PREPARED":
                 cur.execute(
                     "UPDATE products SET stock = stock + %s WHERE product_id = %s;",
-                    (res["qty"], res["product_id"]),
+                    (row["qty"], row["product_id"]),
                 )
+                cur.execute(
+                    "UPDATE tx_records SET state = 'ABORTED' WHERE tx_id = %s;",
+                    (tx_id,),
+                )
+                logging.info(f"tx={tx_id} ABORT -> ABORTED (restored qty={row['qty']})")
+
+            cur.execute("SELECT state FROM tx_records WHERE tx_id = %s;", (tx_id,))
+            state = cur.fetchone()["state"]
         conn.commit()
-        return {"status": "released", "order_id": req.order_id}
+        return {"state": state}
+    finally:
+        conn.close()
+
+
+@app.get("/tx/{tx_id}")
+def get_tx(tx_id: str):
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT state FROM tx_records WHERE tx_id = %s;", (tx_id,))
+            row = cur.fetchone()
+            if not row:
+                return JSONResponse(status_code=404, content={"error": "unknown_tx"})
+            return {"state": row["state"]}
     finally:
         conn.close()
 
@@ -162,7 +225,7 @@ def reset():
     conn = get_conn()
     try:
         with conn.cursor() as cur:
-            cur.execute("TRUNCATE TABLE reservations;")
+            cur.execute("TRUNCATE TABLE tx_records;")
             cur.execute("TRUNCATE TABLE products;")
             seed_products(cur)
         conn.commit()
