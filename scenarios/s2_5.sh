@@ -8,8 +8,7 @@ if [ -f .state.env ]; then
 fi
 
 SHOP_URL="http://${SHOP_IP}:8080"
-WH_URL="http://${WAREHOUSE_IP}:8081"
-BK_URL="http://${BANK_IP}:8082"
+
 
 echo "Скидання стану системи"
 curl -sS -X POST "${BASE_URL}/admin/reset" | python3 -m json.tool
