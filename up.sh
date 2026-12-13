@@ -221,6 +221,69 @@ USE_2PC=true"
 
 generate_userdata "shop" "8080" "shop" "$SHOP_EXTRA_ENV" "/tmp/ud_shop.sh"
 
+# скрипт резервного копіювання всіх 3 БД (shop, warehouse, bank) у S3 з префіксом backups/
+cat <<'EOF' >> /tmp/ud_shop.sh
+
+cat <<'EOT' > /opt/app/backup_db.sh
+#!/bin/bash
+set -euo pipefail
+
+set -a
+source /etc/shop-base.env
+[ -f /etc/shop.env ] && source /etc/shop.env
+set +a
+
+TIMESTAMP=$(date -u +"%Y-%m-%d_%H-%M-%S")
+
+for DB in shop warehouse bank; do
+    DUMP_FILE="/tmp/${DB}_${TIMESTAMP}.sql.gz"
+    S3_URI="s3://${S3_BUCKET}/backups/${DB}_${TIMESTAMP}.sql.gz"
+
+    MYSQL_PWD="${DB_PASS}" mysqldump \
+        -h "${DB_HOST}" \
+        -P "${DB_PORT:-3306}" \
+        -u "${DB_USER}" \
+        --single-transaction \
+        --no-tablespaces \
+        --set-gtid-purged=OFF \
+        "${DB}" | gzip > "${DUMP_FILE}"
+
+    aws s3 cp "${DUMP_FILE}" "${S3_URI}" --only-show-errors
+    rm -f "${DUMP_FILE}"
+    echo "[$(date -u)] Backup uploaded: ${S3_URI}"
+done
+EOT
+
+chmod +x /opt/app/backup_db.sh
+
+# Systemd сервіс та таймер для автоматичного бекапу (щогодини + через 2 хв після старту)
+cat <<'EOT' > /etc/systemd/system/db-backup.service
+[Unit]
+Description=Backup RDS databases (shop, warehouse, bank) to S3
+After=network-online.target shop.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/app/backup_db.sh
+EOT
+
+cat <<'EOT' > /etc/systemd/system/db-backup.timer
+[Unit]
+Description=Periodic RDS backup to S3
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=1h
+Unit=db-backup.service
+
+[Install]
+WantedBy=timers.target
+EOT
+
+systemctl daemon-reload
+systemctl enable --now db-backup.timer
+EOF
+
 SHOP_EC2=$(aws ec2 run-instances --region "$REGION" \
     --image-id "$AMI_ID" --instance-type t3.micro --key-name "$KEY_NAME" \
     --security-group-ids "$SHOP_SG" \
