@@ -245,7 +245,6 @@ for DB in shop warehouse bank; do
         -u "${DB_USER}" \
         --single-transaction \
         --no-tablespaces \
-        --set-gtid-purged=OFF \
         "${DB}" | gzip > "${DUMP_FILE}"
 
     aws s3 cp "${DUMP_FILE}" "${S3_URI}" --only-show-errors
